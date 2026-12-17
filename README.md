@@ -1,6 +1,6 @@
 # CORDIC FM Synthesizer for Tiny Tapeout
 
-An FM synthesizer and angle sensor that share one multiplier-free CORDIC unit, targeting one Sky130 tile.
+An FM synthesizer and angle sensor that share one multiplier-free CORDIC unit, targeting one tile on the Tiny Tapeout IHP 27a shuttle (`ihp-sg13cmos5l`).
 
 - [How it works, pinout and how to test](docs/info.md)
 - [Verilog](src/project.v)
@@ -23,4 +23,4 @@ On Linux, `make` in `test/` also works, and is what CI uses.
 
 ## License
 
-Source files are Apache 2.0 where marked (see [LICENSE-APACHE](LICENSE-APACHE)); this covers the parts based on the [Tiny Tapeout Verilog template](https://github.com/TinyTapeout/ttsky-verilog-template). Everything else is [MIT](LICENSE).
+Source files are Apache 2.0 where marked (see [LICENSE-APACHE](LICENSE-APACHE)); this covers the parts based on the [Tiny Tapeout Verilog template](https://github.com/TinyTapeout/ttihp-verilog-template). Everything else is [MIT](LICENSE).
