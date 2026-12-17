@@ -15,6 +15,13 @@ pip install -r test/requirements.txt
 python test/run.py
 ```
 
+To see waveforms, record one test and open it in GTKWave:
+
+```
+python test/run.py test_dac_pitch --waves
+gtkwave test/tb.fst test/synth.gtkw
+```
+
 On Linux, `make` in `test/` also works, and is what CI uses.
 
 ## Hear it
