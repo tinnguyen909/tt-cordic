@@ -4,10 +4,14 @@
  *
  * CORDIC FM synthesizer and angle sensor for Tiny Tapeout.
  *
- * One CORDIC unit is shared. In synth mode it runs twice per audio sample:
- * first for the FM modulator, then for the carrier whose phase it shifts.
- * In angle mode it runs in reverse to find the angle of an (X, Y) vector.
- * A bit-exact Python model lives in model/cordic_synth.py.
+ * One bit-serial CORDIC unit is shared. In synth mode it runs twice per audio
+ * sample: first for the FM modulator, then for the carrier whose phase it
+ * shifts. In angle mode it runs in reverse to find the angle of an (X, Y)
+ * vector. A bit-exact Python model lives in model/cordic_synth.py.
+ *
+ * Bit-serial means that x, y and z shift right by one bit per clock, LSB first,
+ * while single-bit adders feed the results back in at the top. This takes 16
+ * clocks per iteration, but needs no wide adders or barrel shifters.
  */
 
 `default_nettype none
@@ -33,7 +37,7 @@ module tt_um_tinnguyen909_cordic_synth (
   // Two-flop synchronizers; the third stage is for edge detection.
   reg [2:0] gate_s, load_x_s, load_y_s;
   reg [1:0] angle_s;
-  always @(posedge clk) begin
+  always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       gate_s   <= 0;
       load_x_s <= 0;
@@ -46,33 +50,55 @@ module tt_um_tinnguyen909_cordic_synth (
       load_y_s <= {load_y_s[1:0], uio_in[6]};
     end
   end
-  wire gate       = gate_s[1];
-  wire gate_rise  = gate_s[1] & ~gate_s[2];
-  wire angle_mode = angle_s[1];
-  wire load_x     = angle_mode & load_x_s[1] & ~load_x_s[2];
-  wire load_y     = angle_mode & load_y_s[1] & ~load_y_s[2];
+  reg  angle_mode;
+  wire gate      = gate_s[1];
+  wire gate_rise = gate_s[1] & ~gate_s[2];
+  wire load_x    = angle_mode & load_x_s[1] & ~load_x_s[2];
+  wire load_y    = angle_mode & load_y_s[1] & ~load_y_s[2];
 
   // ------------------------------------------------------------- sequencer
-  // Synth mode: 512 clocks per sample (48.8 kHz at 25 MHz).
-  //   511: load modulator, 0-11: iterate, 15: load carrier,
-  //   16-27: iterate, 31: capture sample
-  // Angle mode: load_y restarts the count at 0, 0-11: iterate, 15: capture angle,
-  //   then the count stops at 511.
+  // A sample is 32 slots of 16 clocks (48.8 kHz at 25 MHz). Clocks 0-13 of a
+  // slot process one bit each; 14 and 15 prepare the next slot.
+  //
+  //   slot   synth mode                        angle mode
+  //   30     z <= modulator angle
+  //   31     x <= modulator size, y <= 0
+  //   0-11   iterate
+  //   14     z <= carrier angle
+  //   15     x <= envelope, y <= 0             y <= Y, turn by 180 if X < 0
+  //   16-27  iterate (phase steps in 16-17)    iterate
+  //   28     capture sample, step envelope     capture angle, x <= X, stop
+  //
+  // The mode only changes at the end of slot 28, when nothing is in progress.
   reg [8:0] cnt;
-  always @(posedge clk) begin
-    if (!rst_n) cnt <= 9'd511;
-    else if (load_y) cnt <= 0;
-    else if (!(angle_mode && cnt == 9'd511)) cnt <= cnt + 1'b1;
+  wire [4:0] slot = cnt[8:4];
+  wire [3:0] k    = cnt[3:0];
+  wire [3:0] iter = cnt[7:4];
+  wire second     = cnt[8];
+
+  wire shifting  = k < 4'd14;
+  wire iterating = iter < 4'd12;
+  wire set_angle = (iter == 4'd14);
+  wire set_start = (iter == 4'd15);
+  wire finish    = (slot == 5'd28);
+  wire capture   = finish && k == 4'd14;
+  wire parked    = finish && k == 4'd15;
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      cnt        <= {5'd29, 4'd15};
+      angle_mode <= 0;
+    end else begin
+      if (load_x) cnt <= {5'd28, 4'd0};
+      else if (load_y) cnt <= {5'd15, 4'd0};
+      else if (!(parked && angle_mode)) cnt <= cnt + 1'b1;
+      if (parked) angle_mode <= angle_s[1];
+    end
   end
-  wire [3:0] iter = cnt[3:0];
-  wire iterate      = (iter < 4'd12) && (cnt[8:5] == 0) && !(angle_mode && cnt[4]);
-  wire load_mod     = !angle_mode && cnt == 9'd511;
-  wire load_carrier = !angle_mode && cnt == 9'd15;
-  wire end_sample   = !angle_mode && cnt == 9'd31;
-  wire end_angle    = angle_mode && cnt == 9'd15;
 
   // ----------------------------------------------------- phase accumulator
   // Runs at half the note frequency so that a 3.5x modulator stays continuous.
+  // It is read and updated by rotating it, always by 20 places in total.
   reg [13:0] inc_top;
   always @(*) begin
     case (note)
@@ -94,24 +120,25 @@ module tt_um_tinnguyen909_cordic_synth (
       4'd15: inc_top = 14'd13363;
     endcase
   end
-  wire [13:0] inc = inc_top >> ~octave;  // ~octave == 3 - octave
+  // Bit of (inc_top >> (3 - octave)) to add at this clock.
+  wire [4:0]  inc_index = {cnt[4], k} + {3'b000, ~octave};
+  wire [31:0] inc_wide  = {18'b0, inc_top};
+  wire        inc_bit   = phase_step && inc_wide[inc_index];
 
+  wire phase_step = (slot == 5'd16) || (slot == 5'd17 && k < 4'd4);
+  wire phase_turn = !angle_mode &&
+                    (phase_step || (set_angle && shifting) || (set_start && k < 4'd6));
   reg [19:0] phase;
-  always @(posedge clk) begin
-    if (!rst_n) phase <= 0;
-    else if (end_sample) phase <= phase + {6'b0, inc};
-  end
-
-  // Modulator angle: 1, 2, 3 or 3.5 times the note frequency.
-  wire [13:0] p1 = phase[19:6], p2 = phase[18:5], p4 = phase[17:4], p8 = phase[16:3];
-  reg  [13:0] mod_angle;
-  always @(*) begin
-    case (ratio)
-      2'd0: mod_angle = p2;
-      2'd1: mod_angle = p8 - p4;
-      2'd2: mod_angle = p8 - p2;
-      2'd3: mod_angle = p8 - p1;
-    endcase
+  reg        phase_carry;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      phase       <= 0;
+      phase_carry <= 0;
+    end else begin
+      if (phase_turn) phase <= {phase[0] ^ inc_bit ^ phase_carry, phase[19:1]};
+      phase_carry <= phase_step &&
+                     ((phase[0] & inc_bit) | (phase_carry & (phase[0] | inc_bit)));
+    end
   end
 
   // -------------------------------------------------------------- envelope
@@ -129,20 +156,18 @@ module tt_um_tinnguyen909_cordic_synth (
       default: env_tick = (prescale[6:0] == 0) && (!gate || prescale[9:7] == 0);
     endcase
   end
-  always @(posedge clk) begin
+  wire env_up   = attack && env != 8'd255;
+  wire env_down = !attack && env != 0 && env_tick && !(gate && sustain);
+  always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       env      <= 0;
       prescale <= 0;
       attack   <= 0;
     end else begin
-      if (end_sample) begin
+      if (capture && !angle_mode) begin
         prescale <= prescale + 1'b1;
-        if (attack) begin
-          if (env == 8'd255) attack <= 0;
-          else env <= env + 1'b1;
-        end else if (env != 0 && env_tick && !(gate && sustain)) begin
-          env <= env - 1'b1;
-        end
+        if (env_up || env_down) env <= env + {{7{env_down}}, 1'b1};
+        if (!env_up) attack <= 0;
       end
       if (!gate) attack <= 0;
       else if (gate_rise) attack <= 1;
@@ -151,70 +176,120 @@ module tt_um_tinnguyen909_cordic_synth (
 
   // ---------------------------------------------------------------- CORDIC
   // z is an angle where 2^14 is one full turn.
-  reg signed [13:0] x, y, z;
+  reg [13:0] x, y, z;
+  reg carry_x, carry_y, carry_z;
+  reg sign_x, sign_y;
+  // While iterating: subtract from x and z, add to y. In slots 15 and 31:
+  // turn the starting vector by 180 degrees.
+  reg dir;
 
-  reg [11:0] atan;
+  reg [13:0] atan;
   always @(*) begin
     case (iter)
-      4'd0:    atan = 12'd2048;
-      4'd1:    atan = 12'd1209;
-      4'd2:    atan = 12'd639;
-      4'd3:    atan = 12'd324;
-      4'd4:    atan = 12'd163;
-      4'd5:    atan = 12'd81;
-      4'd6:    atan = 12'd41;
-      4'd7:    atan = 12'd20;
-      4'd8:    atan = 12'd10;
-      4'd9:    atan = 12'd5;
-      4'd10:   atan = 12'd3;
-      default: atan = 12'd1;
+      4'd0:    atan = 14'd2048;
+      4'd1:    atan = 14'd1209;
+      4'd2:    atan = 14'd639;
+      4'd3:    atan = 14'd324;
+      4'd4:    atan = 14'd163;
+      4'd5:    atan = 14'd81;
+      4'd6:    atan = 14'd41;
+      4'd7:    atan = 14'd20;
+      4'd8:    atan = 14'd10;
+      4'd9:    atan = 14'd5;
+      4'd10:   atan = 14'd3;
+      default: atan = 14'd1;
     endcase
   end
+  wire [15:0] atan_wide = {2'b00, atan};
 
-  // Rotation drives z to 0 (gives sine); vectoring drives y to 0 (gives angle).
-  wire rotate_pos = angle_mode ? y[13] : ~z[13];
-  wire signed [13:0] x_shift = x >>> iter;
-  wire signed [13:0] y_shift = y >>> iter;
-  wire signed [13:0] atan_s  = {2'b00, atan};
+  // Current bit of x >>> iter and y >>> iter. Once the tap would pass the top
+  // of the old value, use its sign bit instead.
+  wire        past_top = ({1'b0, k} + {1'b0, iter}) > 5'd13;
+  wire [15:0] x_wide   = {2'b00, x};
+  wire [15:0] y_wide   = {2'b00, y};
+  wire        x_tap    = past_top ? sign_x : x_wide[iter];
+  wire        y_tap    = past_top ? sign_y : y_wide[iter];
 
-  // Subtract by inverting and adding 1, so each axis needs only one adder.
-  wire [13:0] x_next = x + (y_shift ^ {14{rotate_pos}}) + {13'b0, rotate_pos};
-  wire [13:0] y_next = y + (x_shift ^ {14{~rotate_pos}}) + {13'b0, ~rotate_pos};
-  wire [13:0] z_next = z + (atan_s ^ {14{rotate_pos}}) + {13'b0, rotate_pos};
+  // Starting vector, one bit at a time. The envelope sets its length, so volume
+  // and FM depth need no multiplier. In angle mode it comes from the pins.
+  wire        modulator = second;  // slots 30-31, as opposed to 14-15
+  wire [2:0]  start_shift = (modulator && !angle_mode) ? {1'b0, depth} + 3'd1 : 3'd4;
+  wire [4:0]  start_index = {1'b0, k} - {2'b00, start_shift};
+  wire [7:0]  start_value = angle_mode ? ui_in : env;
+  wire        start_mute  = modulator && depth == 0 && !angle_mode;
+  wire        start_bit   = (start_index[4:3] == 2'b00) ? start_value[start_index[2:0]] && !start_mute
+                                                        : angle_mode && ui_in[7] && k[3];
 
-  // Starting point for a rotation. The envelope sets the starting length, so
-  // volume and FM depth need no multiplier.
-  reg [13:0] start_x;
+  // Operands of the z adder. Slots 14 and 30 build the starting angle:
+  // carrier = phase + 2 * modulator output, modulator = 1, 2, 3 or 3.5 * phase.
+  reg a_z, b_z;
   always @(*) begin
-    if (load_carrier) start_x = {2'b00, env, 4'b0000};
-    else
-      case (depth)
-        2'd0: start_x = 14'd0;
-        2'd1: start_x = {4'b0000, env, 2'b00};
-        2'd2: start_x = {3'b000, env, 3'b000};
-        2'd3: start_x = {2'b00, env, 4'b0000};
+    if (!set_angle) begin
+      a_z = z[0];
+      b_z = atan_wide[k] ^ dir;
+    end else if (!modulator) begin
+      a_z = phase[5];
+      b_z = y[0] && k != 0;
+    end else begin
+      a_z = (ratio == 0) ? phase[5] : phase[3];
+      case (ratio)
+        2'd0: b_z = 1'b1;
+        2'd1: b_z = ~phase[4];
+        2'd2: b_z = ~phase[5];
+        2'd3: b_z = ~phase[6];
       endcase
+    end
   end
-  wire [13:0] start_z = load_carrier ? p2 + {y[12:0], 1'b0} : mod_angle;
-  // CORDIC only converges within +-99 degrees, so turn by 180 first if needed.
-  wire flip = start_z[13] ^ start_z[12];
+  wire b_x = y_tap ^ dir;
+  wire b_y = x_tap ^ ~dir;
+
+  reg x_in, y_in, z_in;
+  always @(*) begin
+    // x
+    if (finish) x_in = start_bit;
+    else if (set_start) x_in = (angle_mode ? x[0] : start_bit) ^ dir;
+    else x_in = x[0] ^ b_x ^ carry_x;
+    // y
+    if (finish) y_in = z[0];
+    else if (set_start) y_in = angle_mode && (start_bit ^ dir);
+    else y_in = y[0] ^ b_y ^ carry_y;
+    // z: 32 is half an output step, so the 8-bit angle is rounded
+    if (finish) z_in = z[0];
+    else if (set_start) z_in = (k == 4'd5) || (k == 4'd13 && dir);
+    else z_in = a_z ^ b_z ^ carry_z;
+  end
+
+  wire finish_angle = finish && angle_mode;
+  wire x_shift = shifting && (iterating || set_start || finish_angle);
+  wire y_shift = shifting && (iterating || set_start || finish_angle || (set_angle && k != 0));
+  wire z_shift = shifting && (iterating || set_angle || finish_angle || (set_start && angle_mode));
 
   always @(posedge clk) begin
-    if (load_x) begin
-      x <= {{2{ui_in[7]}}, ui_in, 4'b0000};
-    end else if (load_y) begin
-      // 32 is half an output step, so the 8-bit result is rounded.
-      x <= x[13] ? ~x : x;
-      y <= {{2{ui_in[7]}}, ui_in, 4'b0000} ^ {14{x[13]}};
-      z <= {x[13], 13'd32};
-    end else if (load_mod || load_carrier) begin
-      x <= (flip && start_x != 0) ? ~start_x : start_x;
-      y <= 0;
-      z <= {start_z[13] ^ flip, start_z[12:0]};
-    end else if (iterate) begin
-      x <= x_next;
-      y <= y_next;
-      z <= z_next;
+    if (x_shift) x <= {x_in, x[13:1]};
+    if (y_shift) y <= {y_in, y[13:1]};
+    if (z_shift) z <= {z_in, z[13:1]};
+    // CORDIC only converges within +-99 degrees, so starting angles beyond
+    // +-90 are turned by 180, which makes the top two bits equal.
+    else if (set_start && !angle_mode) z[13] <= z[12];
+
+    if (load_y) begin
+      dir <= x[13];
+    end else if (k == 4'd14) begin
+      sign_x <= x[13];
+      sign_y <= y[13];
+      if (set_angle) dir <= (z[13] ^ z[12]) && env != 0 && !start_mute;
+      else dir <= angle_mode ? y[13] : ~z[13];
+    end
+
+    if (k == 4'd15) begin
+      carry_x <= dir;
+      carry_y <= ~dir;
+      // The next slot is 14 or 30: add for the carrier, subtract for the modulator.
+      carry_z <= (iter == 4'd13) ? second : dir;
+    end else if (shifting) begin
+      carry_x <= (x[0] & b_x) | (carry_x & (x[0] | b_x));
+      carry_y <= (y[0] & b_y) | (carry_y & (y[0] | b_y));
+      carry_z <= (a_z & b_z) | (carry_z & (a_z | b_z));
     end
   end
 
@@ -224,14 +299,13 @@ module tt_um_tinnguyen909_cordic_synth (
   reg [11:0] sample;  // offset binary in synth mode, angle in angle mode
   reg [11:0] dac_sum;
   reg        dac_out;
-  always @(posedge clk) begin
+  always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       sample  <= 12'h800;
       dac_sum <= 0;
       dac_out <= 0;
     end else begin
-      if (end_sample) sample <= {~y[13], y[12:2]};
-      else if (end_angle) sample <= z[13:2];
+      if (capture) sample <= {y[13] ^ ~angle_mode, y[12:2]};
       {dac_out, dac_sum} <= {1'b0, dac_sum} + {1'b0, sample};
     end
   end

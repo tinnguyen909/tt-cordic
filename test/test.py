@@ -33,9 +33,12 @@ def set_synth(dut, note=9, octave=2, gate=True, sustain=False, ratio=0, depth=0)
     dut.uio_in.value = ratio | depth << 2
 
 
-async def to_mid_sample(dut):
-    """After reset, go to clock 100 of sample 0, clear of the CORDIC work."""
-    await ClockCycles(dut.clk, 101)
+async def first_sample(dut):
+    """After reset, go to just after sample 0 appears.
+
+    Pins changed here, or after each next_sample(), apply to the whole next sample.
+    """
+    await ClockCycles(dut.clk, 500)
     await FallingEdge(dut.clk)
 
 
@@ -47,7 +50,7 @@ async def next_sample(dut):
 @cocotb.test()
 async def test_reset_and_silence(dut):
     await reset(dut)
-    await to_mid_sample(dut)
+    await first_sample(dut)
     assert dut.uio_oe.value == 0x80
     for _ in range(5):
         await next_sample(dut)
@@ -59,7 +62,7 @@ async def test_synth_matches_model(dut):
     """Random notes and patches, checked against the model on every sample."""
     rng = random.Random(1)
     await reset(dut)
-    await to_mid_sample(dut)
+    await first_sample(dut)
     model = Synth()
     model.step(note=0, octave=0, gate=False)  # sample 0 ran with all pins low
     patches = [(r, d) for r in range(4) for d in range(4)]
@@ -80,7 +83,7 @@ async def test_synth_matches_model(dut):
 async def test_envelope_decay(dut):
     """A released note decays to exact silence."""
     await reset(dut)
-    await to_mid_sample(dut)
+    await first_sample(dut)
     model = Synth()
     model.step(note=0, octave=0, gate=False)
     set_synth(dut, gate=True)
@@ -101,7 +104,7 @@ async def test_envelope_decay(dut):
 async def test_dac_pitch(dut):
     """Recover the tone from the 1-bit DAC pin and check its frequency and size."""
     await reset(dut)
-    await to_mid_sample(dut)
+    await first_sample(dut)
     set_synth(dut, note=9, octave=3, gate=True, sustain=True)  # A5
     for _ in range(260):
         await next_sample(dut)
@@ -127,14 +130,15 @@ async def test_dac_pitch(dut):
 async def measure_angle(dut, x, y):
     dut.ui_in.value = x & 0xFF
     dut.uio_in.value = 0x30  # angle mode, load X
-    await ClockCycles(dut.clk, 4)
+    await ClockCycles(dut.clk, 20)
     dut.uio_in.value = 0x10
     await ClockCycles(dut.clk, 4)
     dut.ui_in.value = y & 0xFF
     dut.uio_in.value = 0x50  # angle mode, load Y and start
-    await ClockCycles(dut.clk, 4)
-    dut.uio_in.value = 0x10
     await ClockCycles(dut.clk, 20)
+    dut.uio_in.value = 0x10
+    dut.ui_in.value = random.randrange(256)  # no longer needed
+    await ClockCycles(dut.clk, 220)
     await FallingEdge(dut.clk)
     return int(dut.uo_out.value)
 
@@ -160,3 +164,33 @@ async def test_angle_mode(dut):
     set_synth(dut, gate=False)
     await ClockCycles(dut.clk, 1200)
     assert dut.uo_out.value == 0x80
+
+
+@cocotb.test()
+async def test_mode_switch_keeps_pitch(dut):
+    """Leaving and re-entering synth mode at any moment must not detune the note."""
+    rng = random.Random(3)
+    await reset(dut)
+    await first_sample(dut)
+    set_synth(dut, note=9, octave=3, sustain=True)  # A5
+    for _ in range(40):
+        await next_sample(dut)
+    for _ in range(6):
+        await ClockCycles(dut.clk, rng.randrange(1, 512))
+        dut.uio_in.value = 0x10
+        await ClockCycles(dut.clk, rng.randrange(600, 1100))
+        if rng.random() < 0.7:  # leave while a measurement is still running
+            dut.uio_in.value = 0x50
+            await ClockCycles(dut.clk, rng.randrange(5, 260))
+        set_synth(dut, note=9, octave=3, sustain=True)
+        await ClockCycles(dut.clk, 1100)
+        rises = []
+        previous = 255
+        for n in range(230):
+            await next_sample(dut)
+            value = int(dut.uo_out.value)
+            if previous < 128 <= value:
+                rises.append(n)
+            previous = value
+        period = (rises[-1] - rises[0]) / (len(rises) - 1)
+        assert abs(period - FS / note_hz(9, 3)) < 0.5, (period, rises)
